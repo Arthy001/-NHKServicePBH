@@ -1,0 +1,19 @@
+## Visual Studio .gitignore
+.vs/
+[Bb]in/
+[Oo]bj/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.log
+UpgradeLog.htm
+
+## Build installers
+NHKServiceSetup/Debug/
+NHKServiceSetup/Release/
+
+## Runtime logs
+NHKService/Logs/*.txt
+NHKService/Error Log/*.txt
+NHKService/Error Logs/*.txt
