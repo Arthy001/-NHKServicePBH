@@ -2,7 +2,7 @@
 ; Application: NHKService Windows Service Installer
 
 #define MyAppName "NHKService"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "NHK"
 #define MyAppExeName "NHKService.exe"
 #define MyAppSourceDir "..\NHKService\bin\Release"

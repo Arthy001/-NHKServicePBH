@@ -2,6 +2,7 @@
 using System.Collections.Specialized;
 using System.Configuration;
 using System.IO;
+using System.Reflection;
 using System.ServiceProcess;
 using System.Threading;
 
@@ -27,7 +28,9 @@ namespace NHKService
         protected override void OnStart(string[] args)
         {
             _stopEvent.Reset();
-            WriteLog("Starting.", false);
+            Version ver = Assembly.GetExecutingAssembly().GetName().Version;
+            string verText = ver != null ? ver.ToString(3) : "1.0.0";
+            WriteLog("Starting NHKService v" + verText + ".", false);
 
             _worker = new Thread(GetData);
             _worker.IsBackground = false;
