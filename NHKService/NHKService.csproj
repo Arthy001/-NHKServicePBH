@@ -49,6 +49,7 @@
     <Reference Include="System.Xml" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="CsvImportProcessor.cs" />
     <Compile Include="db.cs" />
     <Compile Include="Form1.cs">
       <SubType>Form</SubType>

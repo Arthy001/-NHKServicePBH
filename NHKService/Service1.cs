@@ -1,25 +1,17 @@
 ﻿using System;
-using System.Collections.Generic;
 using System.Collections.Specialized;
-using System.ComponentModel;
 using System.Configuration;
-using System.Data;
-using System.Data.SqlClient;
-using System.Diagnostics;
 using System.IO;
-using System.Linq;
-using System.Net;
 using System.ServiceProcess;
-using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading;
-using System.Threading.Tasks;
 
 namespace NHKService
 {
     public partial class Service1 : ServiceBase
     {
-        Thread mworker;
+        private Thread _worker;
+        private readonly ManualResetEvent _stopEvent = new ManualResetEvent(false);
+        private static readonly object _logLock = new object();
 
         public Service1()
         {
@@ -32,533 +24,221 @@ namespace NHKService
             this.OnStart(null);
         }
 
-
         protected override void OnStart(string[] args)
         {
-            string strPath = AppDomain.CurrentDomain.BaseDirectory 
-                + @"Logs\Log "+ DateTime.Now.ToString("yyyy-MM-dd") +".txt";
+            _stopEvent.Reset();
+            WriteLog("Starting.", false);
 
-            System.IO.File.AppendAllText(@strPath, DateTime.Now.ToString("HH:mm:ss.fff") + " Starting." + Environment.NewLine);
-
-            mworker = new Thread(GetData);
-            mworker.IsBackground = false;
-            mworker.Start();
+            _worker = new Thread(GetData);
+            _worker.IsBackground = false;
+            _worker.Start();
         }
 
         protected override void OnStop()
         {
-            string strPath = AppDomain.CurrentDomain.BaseDirectory + @"Logs\Log " + DateTime.Now.ToString("yyyy-MM-dd") + ".txt";
-            System.IO.File.AppendAllText(@strPath, DateTime.Now.ToString("HH:mm:ss.fff") + " Stopped." + Environment.NewLine);
+            WriteLog("Stopping...", false);
+            _stopEvent.Set();
 
+            if (_worker != null && _worker.IsAlive)
+            {
+                _worker.Join(TimeSpan.FromSeconds(15));
+            }
+
+            WriteLog("Stopped.", false);
         }
 
         public void GetConfigurationUsingSection()
         {
-            /// Connection Location Tracking
-            /// 
             try
             {
                 var applicationSettings = ConfigurationManager.GetSection("LocationConnection") as NameValueCollection;
-                if (applicationSettings.Count == 0)
+                if (applicationSettings == null || applicationSettings.Count == 0)
                 {
-                    Console.WriteLine("Application Settings are not defined");
+                    WriteLog("ERROR: LocationConnection configuration section is missing or empty.", true);
+                    return;
                 }
-                else
-                {
-                   // string strPath = AppDomain.CurrentDomain.BaseDirectory + @"Logs\Log " + DateTime.Now.ToString("yyyy-MM-dd") + ".txt";
-                   // System.IO.File.AppendAllText(@strPath, DateTime.Now.ToString("HH:mm:ss.fff") + " Read file configuration." + Environment.NewLine);
 
-                    foreach (var key in applicationSettings.AllKeys)
+                foreach (var key in applicationSettings.AllKeys)
+                {
+                    if (string.IsNullOrEmpty(key))
+                        continue;
+
+                    switch (key.ToLower())
                     {
-                        switch (key.ToLower())
-                        {
-                            case "server":
-                                db._SERVER = applicationSettings[key];
-                                break;
-                            case "db":
-                                db._DB = applicationSettings[key];
-                                break;
-                            case "user":
-                                db._USER = applicationSettings[key];
-                                break;
-                            case "pass":
-                                db._PASS = applicationSettings[key];
-                                break;
-                            case "souce_path":
-                                db._SOURCE_PATH = applicationSettings[key];
-                                break;
-                            case "imported_path":
-                                db._IMPORTED_PATH = applicationSettings[key];
-                                break;
-                            case "timer":
-                                db._TIMER = Convert.ToInt32(applicationSettings[key]) * 60 * 1000;
-                                break;
-                            case "domain_username":
-                                db.domain_username = applicationSettings[key];
-                                break;
-                            case "domain_password":
-                                db.domain_password = applicationSettings[key];
-                                break;
-                        }
+                        case "server":
+                            db._SERVER = applicationSettings[key];
+                            break;
+                        case "db":
+                            db._DB = applicationSettings[key];
+                            break;
+                        case "user":
+                            db._USER = applicationSettings[key];
+                            break;
+                        case "pass":
+                            db._PASS = applicationSettings[key];
+                            break;
+                        case "souce_path":
+                        case "source_path":
+                            db._SOURCE_PATH = applicationSettings[key];
+                            break;
+                        case "imported_path":
+                            db._IMPORTED_PATH = applicationSettings[key];
+                            break;
+                        case "error_path":
+                            db._ERROR_PATH = applicationSettings[key];
+                            break;
+                        case "timer":
+                            int minutes;
+                            if (int.TryParse(applicationSettings[key], out minutes) && minutes > 0)
+                            {
+                                db._TIMER = minutes * 60 * 1000;
+                            }
+                            else
+                            {
+                                db._TIMER = 60 * 1000;
+                                WriteLog("Warning: Invalid Timer value '" + applicationSettings[key] + "', defaulting to 1 minute.", true);
+                            }
+                            break;
+                        case "domain_username":
+                            db.domain_username = applicationSettings[key];
+                            break;
+                        case "domain_password":
+                            db.domain_password = applicationSettings[key];
+                            break;
                     }
-
-                    db.conn = "Data Source=" + db._SERVER + "; Initial Catalog=" + db._DB + "; User id=" + db._USER + "; Password=" + db._PASS + ";";
-
                 }
 
-            }
-            catch
-            { }
-            
+                if (string.IsNullOrWhiteSpace(db._ERROR_PATH) && !string.IsNullOrWhiteSpace(db._SOURCE_PATH))
+                {
+                    string parent = Path.GetDirectoryName(db._SOURCE_PATH.TrimEnd('\\'));
+                    if (!string.IsNullOrEmpty(parent))
+                    {
+                        db._ERROR_PATH = Path.Combine(parent, "Error");
+                        WriteLog("Warning: Error_Path not configured; defaulting to '" + db._ERROR_PATH + "'.", true);
+                    }
+                }
 
-          
+                db.conn = "Data Source=" + db._SERVER + "; Initial Catalog=" + db._DB + "; User id=" + db._USER + "; Password=" + db._PASS + ";";
+            }
+            catch (Exception ex)
+            {
+                WriteLog("Configuration load error: " + ex.Message, true);
+            }
         }
 
         public void GetData()
         {
-
-            bool ret = false;
-            while (true)
+            do
             {
-
                 try
                 {
-                    string url_path = AppDomain.CurrentDomain.BaseDirectory + @"Logs\Log " + DateTime.Now.ToString("yyyy-MM-dd") + ".txt";
-                    System.IO.File.AppendAllText(url_path, DateTime.Now.ToString("HH:mm:ss.fff") + " Source Path: " + db._SOURCE_PATH  + Environment.NewLine);
-                    
-
-                    Boolean RET = false;
-                    
-                    // ตรวจสอบว่าเป็น network path หรือ local path
-                    bool isNetworkPath = db._SOURCE_PATH.StartsWith("\\\\");
-                    
-                    System.IO.File.AppendAllText(url_path, DateTime.Now.ToString("HH:mm:ss.fff") + " Is Network Path: " + isNetworkPath + Environment.NewLine);
-                    
-                    if (isNetworkPath)
+                    if (string.IsNullOrWhiteSpace(db._SOURCE_PATH) ||
+                        string.IsNullOrWhiteSpace(db._IMPORTED_PATH) ||
+                        string.IsNullOrWhiteSpace(db._ERROR_PATH))
                     {
-                        // ใช้ Impersonation สำหรับ network path (ทำงานได้กับ Windows Service)
-                        System.IO.File.AppendAllText(url_path, DateTime.Now.ToString("HH:mm:ss.fff") + " Using Impersonation for network access" + Environment.NewLine);
-                        System.IO.File.AppendAllText(url_path, DateTime.Now.ToString("HH:mm:ss.fff") + " Username: " + db.domain_username + Environment.NewLine);
-                        
-                        // แยก domain และ username
-                        string domain = "";
-                        string username = db.domain_username;
-                        
-                        if (db.domain_username.Contains("\\"))
-                        {
-                            string[] parts = db.domain_username.Split('\\');
-                            domain = parts[0];
-                            username = parts[1];
-                        }
-                        else if (db.domain_username.Contains("."))
-                        {
-                            // Format: DOMAIN.USERNAME
-                            string[] parts = db.domain_username.Split('.');
-                            domain = parts[0];
-                            username = parts[1];
-                        }
-
-                        using (new Impersonation(domain, username, db.domain_password))
-                        {
-                            System.IO.File.AppendAllText(url_path, DateTime.Now.ToString("HH:mm:ss.fff") + " Impersonation established" + Environment.NewLine);
-                            ProcessFiles(url_path, ref RET);
-                        }
+                        WriteLog("ERROR: Source, Imported, or Error path is not configured.", true);
                     }
                     else
                     {
-                        // ใช้ local path โดยตรง
-                        System.IO.File.AppendAllText(url_path, DateTime.Now.ToString("HH:mm:ss.fff") + " Using local path" + Environment.NewLine);
-                        
-                        // ตรวจสอบว่า path มีอยู่จริงหรือไม่
-                        if (!System.IO.Directory.Exists(db._SOURCE_PATH))
+                        WriteLog("Source Path: " + db._SOURCE_PATH, false);
+                        bool isNetworkPath = db._SOURCE_PATH.StartsWith("\\\\");
+                        WriteLog("Is Network Path: " + isNetworkPath, false);
+
+                        if (isNetworkPath)
                         {
-                            System.IO.File.AppendAllText(url_path, DateTime.Now.ToString("HH:mm:ss.fff") + " ERROR: Directory does not exist!" + Environment.NewLine);
-                            string errorPath = AppDomain.CurrentDomain.BaseDirectory + @"Error Logs\Log " + DateTime.Now.ToString("yyyy-MM-dd") + ".txt";
-                            System.IO.File.AppendAllText(errorPath, DateTime.Now.ToString("HH:mm:ss.fff") + " ERROR: Directory '" + db._SOURCE_PATH + "' does not exist!" + Environment.NewLine);
+                            WriteLog("Using Impersonation for network access | Username: " + db.domain_username, false);
+
+                            string domain = "";
+                            string username = db.domain_username ?? string.Empty;
+
+                            if (username.Contains("\\"))
+                            {
+                                string[] parts = username.Split('\\');
+                                domain = parts[0];
+                                username = parts[1];
+                            }
+                            else if (username.Contains("."))
+                            {
+                                string[] parts = username.Split('.');
+                                domain = parts[0];
+                                username = parts[1];
+                            }
+
+                            using (new Impersonation(domain, username, db.domain_password))
+                            {
+                                WriteLog("Impersonation established.", false);
+                                ProcessFiles();
+                            }
                         }
                         else
                         {
-                            System.IO.File.AppendAllText(url_path, DateTime.Now.ToString("HH:mm:ss.fff") + " Directory exists, processing files..." + Environment.NewLine);
-                            ProcessFiles(url_path, ref RET);
+                            WriteLog("Using local path.", false);
+                            ProcessFiles();
                         }
                     }
-
-                    
                 }
                 catch (Exception ex)
                 {
-                    string strPath = AppDomain.CurrentDomain.BaseDirectory + @"Error Logs\Log " + DateTime.Now.ToString("yyyy-MM-dd") + ".txt";
-                    System.IO.File.AppendAllText(@strPath,  DateTime.Now.ToString("HH:mm:ss:fff") + " Exception Error " + ex.Message + Environment.NewLine);
-
+                    WriteLog("Exception Error: " + ex.Message, true);
                 }
-
-                
-
-                Thread.Sleep(db._TIMER);
-
             }
-
-
+            while (!_stopEvent.WaitOne(db._TIMER));
         }
 
-        private void ProcessFiles(string url_path, ref Boolean RET)
+        private void ProcessFiles()
         {
-            /// Read All files in Folder Path
-            /// System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Foo.xml")
-            foreach (string file in Directory.EnumerateFiles(db._SOURCE_PATH, "*.csv"))
+            if (!Directory.Exists(db._SOURCE_PATH))
             {
-                string filePath = @file;
-                string strPath = AppDomain.CurrentDomain.BaseDirectory + @"Logs\Log " + DateTime.Now.ToString("yyyy-MM-dd") + ".txt";
-                System.IO.File.AppendAllText(@strPath, DateTime.Now.ToString("HH:mm:ss.fff") + " Read file " + file + "." + Environment.NewLine);
+                WriteLog("ERROR: Source directory '" + db._SOURCE_PATH + "' does not exist!", true);
+                return;
+            }
 
-                        
+            foreach (string filePath in Directory.EnumerateFiles(db._SOURCE_PATH, "*.csv"))
+            {
+                if (_stopEvent.WaitOne(0))
+                {
+                    WriteLog("Stop requested; halting file processing loop.", false);
+                    break;
+                }
+
+                WriteLog("Processing file: " + filePath, false);
+
                 try
                 {
-                    DataTable dt = new DataTable();
-                    string[] lines = System.IO.File.ReadAllLines(filePath);
-                    if (lines.Length > 0)
-                    {
-                        //first line to create header
-                        string firstLine = lines[0];
-                        string[] headerLabels = firstLine.Split(',');
-                        foreach (string headerWord in headerLabels)
-                        {
-                            dt.Columns.Add(new DataColumn(headerWord));
-                        }
-                        //For Data
-
-                        try
-                        {
-                            for (int i = 1; i < lines.Length; i++)
-                            {
-                                string[] dataWords = SplitCSV(lines[i]);
-                                DataRow dr = dt.NewRow();
-                                int columnIndex = 0;
-                                foreach (string headerWord in headerLabels)
-                                {
-                                    dr[headerWord] = dataWords[columnIndex++];
-                                    //string str = dataWords[columnIndex];
-                                            
-                                }
-                                dt.Rows.Add(dr);
-                            }
-                        }
-                        catch
-                        { }
-
-                    }
-                    if (dt.Rows.Count > 0)
-                    {
-
-                        //dataGridView1.DataSource = dt;
-                        try
-                        {
-                            SqlTransaction objTrans = null;
-                            //string date = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-                            using (SqlConnection connection = new SqlConnection(db.conn))
-                            {
-                                if (connection.State == ConnectionState.Open) connection.Close();
-                                connection.Open();
-
-                                SqlCommand command = connection.CreateCommand();
-                                SqlTransaction transaction;
-
-                                // Start a local transaction.
-                                transaction = connection.BeginTransaction("SampleTransaction");
-
-                                // Must assign both transaction object and connection
-                                // to Command object for a pending local transaction
-                                command.Connection = connection;
-                                command.Transaction = transaction;
-                                //  SqlCommand objCmd1 = new SqlCommand("insert into tblProject values(1, 'TestProject')", objConn);
-                                //  SqlCommand objCmd2 = new SqlCommand("insert into tblProjectMember(MemberID, ProjectID) values(2, 1)", objConn);
-                                try
-                                {
-
-                                    for (int i = 0; i <= dt.Rows.Count - 1; i++)
-                                    {
-                                        string barcode = dt.Rows[i]["barcode"].ToString();
-                                        string site = dt.Rows[i]["site"].ToString();
-                                        string supplier = dt.Rows[i]["supplier"].ToString();
-                                        string sort_name = dt.Rows[i]["sort name"].ToString();
-                                        string due = dt.Rows[i]["due"].ToString();
-                                        string invoice_no = dt.Rows[i]["invoice no."].ToString();
-                                        string branch = dt.Rows[i]["branch"].ToString();
-                                        string order_no = dt.Rows[i]["order no."].ToString();
-                                        string line = dt.Rows[i]["line"].ToString();
-                                        string kb_no = dt.Rows[i]["kb no."].ToString();
-                                        string code_no = dt.Rows[i]["code no."].ToString();
-                                        string part_no = dt.Rows[i]["part no."].ToString();
-                                        string description = dt.Rows[i]["description"].ToString();
-                                        string qty = dt.Rows[i]["qty/pack"].ToString();
-                                        string ship_qty = dt.Rows[i]["ship qty"].ToString();
-                                        string asn_no = dt.Rows[i]["asn no."].ToString();
-                                        string rfid = CREATE_RFID(barcode.Trim());
-
-                                        String query = "INSERT INTO [order_detail] " +
-                                            " ( [barcode] ,[site] ,[supplier] ,[sort_name]  ,[due] " +
-                                            " , [invoice_no] ,[branch]  ,[order_no]  ,[line] ,[kb_no] " +
-                                            " , [code_no] ,[part_no] ,[description]  ,[qty] ,[ship_qty] " +
-                                            " , [asn_no], rfid , [create_date] ) " +
-                                            "  VALUES ( @barcode, @site, @supplier, @sort_name, @due " +
-                                            " , @invoice_no, @branch , @order_no , @line, @kb_no " +
-                                            " , @code_no , @part_no, @description , @qty, @ship_qty " +
-                                            " , @asn_no , @rfid , GETDATE()  )";
-
-
-                                        command.Parameters.AddWithValue("@barcode", barcode.Trim());
-                                        command.Parameters.AddWithValue("@site", site);
-                                        command.Parameters.AddWithValue("@supplier", supplier);
-                                        command.Parameters.AddWithValue("@sort_name", sort_name);
-                                        command.Parameters.AddWithValue("@due", due);
-
-                                        command.Parameters.AddWithValue("@invoice_no", invoice_no);
-                                        command.Parameters.AddWithValue("@branch", branch);
-                                        command.Parameters.AddWithValue("@order_no", order_no);
-                                        command.Parameters.AddWithValue("@line", line);
-                                        command.Parameters.AddWithValue("@kb_no", kb_no);
-
-                                        command.Parameters.AddWithValue("@code_no", code_no);
-                                        command.Parameters.AddWithValue("@part_no", part_no);
-                                        command.Parameters.AddWithValue("@description", description);
-                                        command.Parameters.AddWithValue("@qty", qty);
-                                        command.Parameters.AddWithValue("@ship_qty", ship_qty);
-
-                                        command.Parameters.AddWithValue("@asn_no", asn_no);
-                                        command.Parameters.AddWithValue("@rfid", rfid);
-
-                                        command.CommandText = query;
-                                        command.ExecuteNonQuery();
-                                        command.Parameters.Clear();
-
-
-                                    } // End For
-
-                                    transaction.Commit();
-
-                                    //MessageBox.Show("ทำรายการเรียบร้อย.");
-                                    RET = true;
-
-                                    //dataGridView1.DataSource = null;
-                                    //Add_Authorize();
-
-                                }
-                                catch (Exception ex)
-                                {
-                                    //MessageBox.Show("Commit Exception Type: " + ex.GetType());
-                                    //MessageBox.Show("Message: " + ex.Message);
-
-                                    strPath = AppDomain.CurrentDomain.BaseDirectory 
-                                        + @"Error Logs\Log " + DateTime.Now.ToString("yyyy-MM-dd") + ".txt";
-                                    System.IO.File.AppendAllText(@strPath, 
-                                        DateTime.Now.ToString("HH:mm:ss.fff")
-                                        + " SQL Transaction Error " + ex.GetType()
-                                        + " " + ex.Message + "." + Environment.NewLine);
-
-                                          
-
-                                    // Attempt to roll back the transaction.
-                                    try
-                                    {
-                                        transaction.Rollback();
-                                    }
-                                    catch (Exception ex2)
-                                    {
-                                        // This catch block will handle any errors that may have occurred
-                                        // on the server that would cause the rollback to fail, such as
-                                        // a closed connection.
-                                        //MessageBox.Show("Rollback Exception Type: " + ex2.GetType());
-                                        //MessageBox.Show("Message: " + ex2.Message);
-
-                                        strPath = AppDomain.CurrentDomain.BaseDirectory + @"Error Logs\Log " + DateTime.Now.ToString("yyyy-MM-dd") + ".txt";
-                                        System.IO.File.AppendAllText(@strPath, DateTime.Now.ToString("HH:mm:ss.fff") + " Rollback  SQL Transaction Error "
-                                            + ex2.GetType() + " " + ex2.Message + "." + Environment.NewLine);
-
-                                    }
-                                }
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            //MessageBox.Show("Error: " + ex.Message);
-                            strPath = AppDomain.CurrentDomain.BaseDirectory + @"Error Logs\Log " + DateTime.Now.ToString("yyyy-MM-dd") + ".txt";
-                            System.IO.File.AppendAllText(@strPath, DateTime.Now.ToString("HH:mm:ss.fff") + " Exception Error "
-                                + ex.Message + "." + Environment.NewLine);
-
-                        }
-
-                    }
+                    CsvImportProcessor.ProcessSingleFile(
+                        filePath,
+                        db.conn,
+                        db._IMPORTED_PATH,
+                        db._ERROR_PATH,
+                        WriteLog);
                 }
                 catch (Exception ex)
                 {
-                    //MessageBox.Show(ex.Message);
-                    strPath = AppDomain.CurrentDomain.BaseDirectory + @"Error Logs\Log " + DateTime.Now.ToString("yyyy-MM-dd") + ".txt";
-                    System.IO.File.AppendAllText(@strPath, DateTime.Now.ToString("HH:mm:ss.fff") + " Exception Error "
-                        + ex.Message + "." + Environment.NewLine);
+                    WriteLog("Unexpected error processing '" + filePath + "': " + ex.Message, true);
                 }
-
-                if (RET == true)
-                {
-                    //string strPath = AppDomain.CurrentDomain.BaseDirectory + @"Logs\Log " + DateTime.Now.ToString("yyyy-MM-dd") + ".txt";
-                    System.IO.File.AppendAllText(@strPath, DateTime.Now.ToString("HH:mm:ss.fff") + "Insert file '" + file + "' to database success." + Environment.NewLine);
-
-                    //AddLine(richTextBox1, "Insert file '" + filePaths[i] + "' to database success.");
-                    
-                    // สร้าง destination file path
-                    string fileName = System.IO.Path.GetFileName(file);
-                    string destFile = System.IO.Path.Combine(db._IMPORTED_PATH, fileName);
-                    
-                    // Copy File
-                    try
-                    {
-                        System.IO.File.Copy(file, destFile, true);
-                        System.IO.File.AppendAllText(@strPath, DateTime.Now.ToString("HH:mm:ss.fff") + " ✓ Copy file SUCCESS: '" + file + "' -> '" + destFile + "'" + Environment.NewLine);
-                    }
-                    catch (Exception exCopy)
-                    {
-                        string errorPath = AppDomain.CurrentDomain.BaseDirectory + @"Error Logs\Log " + DateTime.Now.ToString("yyyy-MM-dd") + ".txt";
-                        System.IO.File.AppendAllText(@strPath, DateTime.Now.ToString("HH:mm:ss.fff") + " ✗ Copy file ERROR: " + exCopy.Message + Environment.NewLine);
-                        System.IO.File.AppendAllText(errorPath, DateTime.Now.ToString("HH:mm:ss.fff") + " Copy file ERROR: '" + file + "' -> '" + destFile + "' | " + exCopy.Message + Environment.NewLine);
-                    }
-                    
-                    // Delete File
-                    try
-                    {
-                        System.IO.File.Delete(file);
-                        System.IO.File.AppendAllText(@strPath, DateTime.Now.ToString("HH:mm:ss.fff") + " ✓ Delete file SUCCESS: '" + file + "'" + Environment.NewLine);
-                        System.IO.File.AppendAllText(@strPath, DateTime.Now.ToString("HH:mm:ss.fff") + " ✓ Move file COMPLETED: '" + file + "'" + Environment.NewLine);
-                    }
-                    catch (Exception exDelete)
-                    {
-                        string errorPath = AppDomain.CurrentDomain.BaseDirectory + @"Error Logs\Log " + DateTime.Now.ToString("yyyy-MM-dd") + ".txt";
-                        System.IO.File.AppendAllText(@strPath, DateTime.Now.ToString("HH:mm:ss.fff") + " ✗ Delete file ERROR: " + exDelete.Message + Environment.NewLine);
-                        System.IO.File.AppendAllText(errorPath, DateTime.Now.ToString("HH:mm:ss.fff") + " Delete file ERROR: '" + file + "' | " + exDelete.Message + Environment.NewLine);
-                    }
-
-                }
-                else
-                {
-                    strPath = AppDomain.CurrentDomain.BaseDirectory
-                                    + @"Error Logs\Log " + DateTime.Now.ToString("yyyy-MM-dd") + ".txt";
-                    System.IO.File.AppendAllText(@strPath,
-                        DateTime.Now.ToString("HH:mm:ss.fff") + "Insert file " + file + " to database failed!" + Environment.NewLine);
-
-
-                    //AddLine(richTextBox1, "Insert file '" + filePaths[i] + "' to database failed! ");
-                }
-
             }
         }
 
-        private void BindData(string filePath)
+        private static void WriteLog(string message, bool isError)
         {
             try
             {
-                DataTable dt = new DataTable();
-                string[] lines = System.IO.File.ReadAllLines(filePath);
-                if (lines.Length > 0)
+                string folderName = isError ? "Error Logs" : "Logs";
+                string folderPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, folderName);
+                Directory.CreateDirectory(folderPath);
+
+                string filePath = Path.Combine(folderPath, "Log " + DateTime.Now.ToString("yyyy-MM-dd") + ".txt");
+                string line = DateTime.Now.ToString("HH:mm:ss.fff") + " " + message + Environment.NewLine;
+
+                lock (_logLock)
                 {
-                    //first line to create header
-                    string firstLine = lines[0];
-                    string[] headerLabels = firstLine.Split(',');
-                    foreach (string headerWord in headerLabels)
-                    {
-                        dt.Columns.Add(new DataColumn(headerWord));
-                    }
-                    //For Data
-                    for (int i = 1; i < lines.Length; i++)
-                    {
-                        string[] dataWords = SplitCSV(lines[i]);
-                        DataRow dr = dt.NewRow();
-                        int columnIndex = 0;
-                        foreach (string headerWord in headerLabels)
-                        {
-                            dr[headerWord] = dataWords[columnIndex++];
-                            string str = dataWords[columnIndex++];
-                        }
-                        dt.Rows.Add(dr);
-                    }
-                }
-                if (dt.Rows.Count > 0)
-                {
-                    //dataGridView1.DataSource = dt;
+                    File.AppendAllText(filePath, line);
                 }
             }
-            catch (Exception ex)
+            catch
             {
-                //MessageBox.Show(ex.Message);
+                // Never allow logging failure to crash the Windows Service worker thread
             }
-
-
         }
-
-        private string CREATE_RFID(string Barcode)
-        {
-            string RET = "";
-            string RFID = Barcode;
-            try
-            {
-                if (Barcode.Length < 24)
-                {
-                    for (int i = Barcode.Length; i <= 23; i++)
-                    {
-                        RFID = RFID + "0";
-                    }
-
-                }
-                else
-                {
-                    RFID = Barcode;
-                }
-
-                RET = RFID;
-            }
-            catch (Exception ex)
-            {
-                RET = Barcode;
-            }
-
-            return RET;
-        }
-
-        static Regex csvSplit = new Regex("(?:^|,)(\"(?:[^\"]+|\"\")*\"|[^,]*)", RegexOptions.Compiled);
-
-        public static string[] SplitCSV(string input)
-        {
-
-            List<string> list = new List<string>();
-            string curr = null;
-            foreach (Match match in csvSplit.Matches(input))
-            {
-                curr = match.Value;
-                if (0 == curr.Length)
-                {
-                    list.Add("");
-                }
-
-                list.Add(curr.TrimStart(','));
-            }
-
-            return list.ToArray();
-        }
-        //public static string[] SplitCSV(string input)
-        //{
-
-        //    List<string> list = new List<string>();
-        //    string curr = null;
-        //    foreach (Match match in csvSplit.Matches(input))
-        //    {
-        //        curr = match.Value;
-        //        if (0 == curr.Length)
-        //        {
-        //            list.Add("");
-        //        }
-
-        //        string str = curr.TrimStart(',');
-        //        list.Add(curr.TrimStart(','));
-        //    }
-
-        //    return list.ToArray();
-        //}
     }
 }

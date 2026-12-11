@@ -34,7 +34,8 @@ namespace NHKService
         public static string conn = "";
         public static string _SOURCE_PATH = "";
         public static string _IMPORTED_PATH = "";
-        public static Int32 _TIMER = 1;
+        public static string _ERROR_PATH = "";
+        public static Int32 _TIMER = 60000;
         
         public static string domain_username = "";
         public static string domain_password = "";
